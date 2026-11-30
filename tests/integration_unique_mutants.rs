@@ -121,3 +121,24 @@ fn boolean_literal_is_reported_once() {
     assert_eq!(booleans, 1, "the fixture has one boolean literal");
     assert_eq!(console_total(&stdout), all.len());
 }
+
+#[test]
+fn equal_operators_on_one_line_keep_their_own_ids() {
+    let Some((report, _)) = run_on_fixture() else {
+        return;
+    };
+    let all = mutants(&report);
+    let ids = |list: &[&&serde_json::Value]| {
+        list.iter()
+            .map(|m| m["id"].as_str().expect("id").to_owned())
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let ands: Vec<_> = all
+        .iter()
+        .filter(|m| mutator_name(m).starts_with("Logical: &&"))
+        .collect();
+
+    assert_eq!(ands.len(), 2, "the fixture has two && on one line");
+    assert_eq!(ids(&ands).len(), 2, "each && keeps its own id");
+    assert_eq!(ids(&all.iter().collect::<Vec<_>>()).len(), all.len());
+}

@@ -729,6 +729,24 @@ mod tests {
     }
 
     #[test]
+    fn test_mutation_ids_are_unique_within_a_line() {
+        let source = "bool check(int a, int b, bool c, bool d) => a > b && c && d;\n";
+        let mutations = parse_mutations(source);
+
+        assert_eq!(
+            mutations
+                .iter()
+                .filter(|m| m.operator == MutationOperator::LogicalAndToOr)
+                .count(),
+            2
+        );
+        assert!(has_operator(&mutations, MutationOperator::ComparisonGtToGte));
+        assert!(has_operator(&mutations, MutationOperator::ComparisonGtToLt));
+        let ids: std::collections::HashSet<_> = mutations.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids.len(), mutations.len());
+    }
+
+    #[test]
     fn test_parse_and_find_mutations_covers_core_operator_families() {
         let source = r#"
             import 'package:example/foo.dart';
