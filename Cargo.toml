@@ -192,6 +192,10 @@ serial_test = "3.2"
 # For creating temp directories in tests
 tempfile = "3.14"
 
+[target.'cfg(windows)'.dev-dependencies]
+# For holding a file mapped in memory, which blocks writes to it on Windows
+memmap2 = "0.9"
+
 # Integration test binaries
 [[test]]
 name = "integration_parser"
