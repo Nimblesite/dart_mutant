@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 /// A parsed `--test-command`: the program to spawn and its arguments.
 #[derive(Debug, Clone)]
@@ -53,29 +53,47 @@ impl TestCommand {
         command
             .args(&self.args)
             .current_dir(project_path)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         // Its own process group, so a timeout can stop the whole tree.
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command
             .spawn()
             .with_context(|| format!("Failed to run test command `{}`", self.name))?;
+        let pid = child.id();
         let stdout = read_all(child.stdout.take());
         let stderr = read_all(child.stderr.take());
+        let deadline = tokio::time::Instant::now() + limit;
 
-        let waited = tokio::time::timeout(limit, child.wait()).await;
+        let waited = tokio::time::timeout_at(deadline, child.wait()).await;
         let Ok(status) = waited else {
             debug!(program = %self.name, "test command timed out, stopping it");
-            kill_tree(&mut child).await;
+            kill_tree(pid, &mut child).await;
             stdout.abort();
             stderr.abort();
             return Ok(TestRun::TimedOut);
         };
-        let status =
-            status.with_context(|| format!("Failed to wait for test command `{}`", self.name))?;
-        let stdout = stdout.await.unwrap_or_default();
-        let stderr = stderr.await.unwrap_or_default();
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => {
+                kill_tree(pid, &mut child).await;
+                stdout.abort();
+                stderr.abort();
+                return Err(error)
+                    .with_context(|| format!("Failed to wait for test command `{}`", self.name));
+            }
+        };
+        // A background process can keep the pipes open after the command
+        // exits, so the output is read only until the same deadline.
+        let (stdout, stdout_cut) = collect(stdout, deadline).await;
+        let (stderr, stderr_cut) = collect(stderr, deadline).await;
+        if stdout_cut || stderr_cut {
+            debug!(program = %self.name, "test command left processes holding its output");
+            kill_tree(pid, &mut child).await;
+        }
         let run = TestRun::Finished {
             exit_code: status.code().unwrap_or(-1),
             stdout,
@@ -106,8 +124,8 @@ pub enum TestRun {
 /// `flutter test` runs as a tree (`flutter.bat`, the Flutter tool, the test
 /// engine), and killing only the root leaves the rest running. Windows uses
 /// `taskkill /T`; Unix kills the process group the child leads.
-async fn kill_tree(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
+async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
+    if let Some(pid) = pid {
         #[cfg(windows)]
         let stopped = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
@@ -119,11 +137,26 @@ async fn kill_tree(child: &mut tokio::process::Child) {
             .output()
             .await;
         if let Err(error) = stopped {
-            debug!(pid, %error, "could not stop the test process tree");
+            warn!(pid, %error, "could not stop the test process tree");
         }
     }
     if let Err(error) = child.kill().await {
         debug!(%error, "test process already gone");
+    }
+}
+
+/// Wait for a pipe reader until `deadline`. Returns the text and whether the
+/// deadline cut it short.
+async fn collect(
+    mut reader: tokio::task::JoinHandle<String>,
+    deadline: tokio::time::Instant,
+) -> (String, bool) {
+    let read = tokio::time::timeout_at(deadline, &mut reader).await;
+    if let Ok(text) = read {
+        (text.unwrap_or_default(), false)
+    } else {
+        reader.abort();
+        (String::new(), true)
     }
 }
 
@@ -228,6 +261,30 @@ mod tests {
 
         assert!(matches!(run, TestRun::Finished { exit_code: 0, .. }));
         assert!(dir.path().join("marker").exists());
+    }
+
+    #[tokio::test]
+    async fn background_child_holding_the_output_does_not_hang_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        // The root exits at once and leaves a 5 second child on its stdout.
+        #[cfg(windows)]
+        let line = "cmd /c start /b ping -n 6 127.0.0.1";
+        #[cfg(not(windows))]
+        let line = r#"sh -c "sleep 5 &""#;
+        let command = TestCommand::parse(line).unwrap();
+
+        let start = std::time::Instant::now();
+        let run = command
+            .run(dir.path(), Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "the run waited {:?} for a background child",
+            start.elapsed()
+        );
+        assert!(matches!(run, TestRun::Finished { exit_code: 0, .. }));
     }
 
     #[tokio::test]
