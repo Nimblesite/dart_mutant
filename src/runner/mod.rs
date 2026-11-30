@@ -255,7 +255,13 @@ pub async fn run_mutation_tests(
     let mut results = Vec::with_capacity(handles.len());
     let mut failure = None;
     for handle in handles {
-        let outcome = handle.await?;
+        let outcome = match handle.await {
+            Ok(outcome) => outcome,
+            Err(join_error) => Err(join_error.into()),
+        };
+        if outcome.is_err() {
+            stopped.store(true, Ordering::SeqCst);
+        }
         match outcome {
             Ok(Some(result)) => results.push(result),
             Ok(None) => {}
@@ -276,6 +282,40 @@ pub async fn run_mutation_tests(
         "mutation test run complete"
     );
     Ok(results)
+}
+
+/// Restore the guarded file, or fail with a message that names the file and
+/// the mutant and says where a copy of the original content is saved.
+///
+/// Implements [RUNNER-RESTORE]: the copy keeps the original safe when the file
+/// has no other backup, such as uncommitted changes.
+fn restore_or_stop(guard: &mut FileRestoreGuard, mutation: &Mutation) -> Result<()> {
+    let Err(error) = guard.restore() else {
+        return Ok(());
+    };
+    let file_name = guard.path.file_name().unwrap_or_default().to_string_lossy();
+    let backup = std::env::temp_dir()
+        .join("dart_mutant")
+        .join(format!("{file_name}.{}.orig", mutation.id));
+    let saved = backup
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&backup, &guard.original_content));
+    let copy = match saved {
+        Ok(()) => format!("The original content is saved at {}.", backup.display()),
+        Err(copy_error) => format!("Saving a copy of the original also failed: {copy_error}."),
+    };
+    anyhow::bail!(
+        "Could not restore {} after mutant {} (line {}, `{}` -> `{}`): {}. \
+         The file still holds this mutant; restore it before running again. {}",
+        guard.path.display(),
+        mutation.id,
+        mutation.location.start_line,
+        mutation.original,
+        mutation.mutated,
+        error,
+        copy
+    )
 }
 
 /// Test a single mutation
@@ -327,6 +367,14 @@ async fn test_single_mutation(
     // Write the mutated file
     if let Err(e) = std::fs::write(file_path, &mutated_source) {
         warn!(file = %file_path.display(), error = %e, "failed to write mutated file");
+        // A failed write can leave the file untouched or cut it short.
+        let untouched = std::fs::read_to_string(file_path)
+            .is_ok_and(|now| now == restore_guard.original_content);
+        if untouched {
+            restore_guard.restored = true;
+        } else {
+            restore_or_stop(&mut restore_guard, mutation)?;
+        }
         return Ok(MutantTestResult {
             mutation: mutation.clone(),
             status: MutantStatus::Error,
@@ -339,18 +387,7 @@ async fn test_single_mutation(
     // Run the test command
     let test_result = timeout(timeout_duration, test_command.run(project_path)).await;
 
-    if let Err(error) = restore_guard.restore() {
-        anyhow::bail!(
-            "Could not restore {} after mutant {} (line {}, `{}` -> `{}`): {}. \
-             The file still holds this mutant; restore it before running again.",
-            file_path.display(),
-            mutation.id,
-            mutation.location.start_line,
-            mutation.original,
-            mutation.mutated,
-            error
-        );
-    }
+    restore_or_stop(&mut restore_guard, mutation)?;
 
     // Interpret the result
     let (status, output, error) = match test_result {
@@ -513,7 +550,9 @@ mod tests {
                 let mut other_mutated = false;
                 while !done.load(Ordering::SeqCst) {
                     for (i, file) in files.iter().enumerate() {
-                        let mutated = std::fs::read_to_string(file).unwrap_or_default() != "+ 1";
+                        // Only the full mutant counts: a read can land between
+                        // the truncate and the write, or fail.
+                        let mutated = std::fs::read_to_string(file).is_ok_and(|s| s == "- 1");
                         match &held {
                             None if mutated => held = Some((i, map_file(file))),
                             Some((h, _)) if *h != i && mutated => other_mutated = true,
@@ -549,6 +588,45 @@ mod tests {
             "the error must name the mutant: {message}"
         );
         assert!(!other_mutated, "no mutant may run after the failed restore");
+
+        let backup = message
+            .split("saved at ")
+            .nth(1)
+            .expect("the error must say where the original is saved")
+            .trim_end_matches('.');
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "+ 1");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mutant_that_cannot_be_written_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.dart");
+        std::fs::write(&file, "+ 1").unwrap();
+        let mutation = create_mutation_for_file(&file, "mutant-0");
+        let mapped = map_file(&file);
+
+        let start = Instant::now();
+        let results = run_mutation_tests(
+            dir.path(),
+            &slow_command(),
+            &[mutation],
+            1,
+            30,
+            ProgressBar::hidden(),
+        )
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+        drop(mapped);
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, MutantStatus::Error);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "an untouched file needs no restore, yet the run took {elapsed:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "+ 1");
     }
 
     #[test]
