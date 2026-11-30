@@ -57,7 +57,15 @@ fn run_leaves_every_source_file_unchanged() {
     for args in [
         &["init", "-q"][..],
         &["add", "-A"],
-        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
     ] {
         assert!(git(&project, args).status.success(), "git {args:?} failed");
     }
