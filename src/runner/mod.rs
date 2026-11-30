@@ -10,7 +10,7 @@ use indicatif::ProgressBar;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 pub use test_command::TestCommand;
@@ -18,10 +18,20 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-/// RAII guard that restores a file to its original content on drop
+/// RAII guard that restores a file to its original content on drop, unless
+/// [`FileRestoreGuard::restore`] already ran
 struct FileRestoreGuard {
     path: PathBuf,
     original_content: String,
+    restored: bool,
+}
+
+impl FileRestoreGuard {
+    /// Restore the file now and report the outcome. Drop does nothing after it.
+    fn restore(&mut self) -> std::io::Result<()> {
+        self.restored = true;
+        restore_file(&self.path, &self.original_content, RESTORE_RETRY_WINDOW)
+    }
 }
 
 /// How long a restore keeps retrying while another process holds the file.
@@ -57,6 +67,9 @@ fn is_file_in_use(error: &std::io::Error) -> bool {
 
 impl Drop for FileRestoreGuard {
     fn drop(&mut self) {
+        if self.restored {
+            return;
+        }
         if let Err(e) = restore_file(&self.path, &self.original_content, RESTORE_RETRY_WINDOW) {
             eprintln!(
                 "Warning: Failed to restore file {}: {}",
@@ -166,6 +179,10 @@ pub async fn run_mutation_tests(
     let killed = Arc::new(AtomicUsize::new(0));
     let survived = Arc::new(AtomicUsize::new(0));
 
+    // Implements [RUNNER-RESTORE]: once a mutated file cannot be restored, the
+    // tree holds a stray mutant, so no further mutant may start.
+    let stopped = Arc::new(AtomicBool::new(false));
+
     let handles: Vec<_> = mutations
         .iter()
         .map(|mutation| {
@@ -177,25 +194,41 @@ pub async fn run_mutation_tests(
             let killed = killed.clone();
             let survived = survived.clone();
             let file_locks = file_locks.clone();
+            let stopped = stopped.clone();
 
             tokio::spawn(async move {
                 let Ok(_permit) = semaphore.acquire().await else {
-                    return MutantTestResult {
+                    return Ok(Some(MutantTestResult {
                         mutation: mutation.clone(),
                         status: MutantStatus::Error,
                         duration: Duration::ZERO,
                         output: None,
                         error: Some("Failed to acquire semaphore".to_owned()),
-                    };
+                    }));
                 };
 
                 // Acquire per-file lock to prevent concurrent mutations on same file
                 let file_lock = get_file_lock(&file_locks, &mutation.location.file).await;
                 let _file_guard = file_lock.lock().await;
 
-                let result =
-                    test_single_mutation(&project_path, &test_command, &mutation, timeout_duration)
-                        .await;
+                if stopped.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+
+                let result = match test_single_mutation(
+                    &project_path,
+                    &test_command,
+                    &mutation,
+                    timeout_duration,
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        stopped.store(true, Ordering::SeqCst);
+                        return Err(error);
+                    }
+                };
 
                 // Update counters and progress
                 match result.status {
@@ -213,14 +246,27 @@ pub async fn run_mutation_tests(
                 progress.set_message(format!("killed: {} survived: {}", k, s));
                 progress.inc(1);
 
-                result
+                Ok(Some(result))
             })
         })
         .collect();
 
+    // Wait for every task, so no mutant is still running when this returns.
     let mut results = Vec::with_capacity(handles.len());
+    let mut failure = None;
     for handle in handles {
-        results.push(handle.await?);
+        let outcome = handle.await?;
+        match outcome {
+            Ok(Some(result)) => results.push(result),
+            Ok(None) => {}
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = failure {
+        warn!(%error, "stopping: a mutated file could not be restored");
+        return Err(error);
     }
 
     info!(
@@ -233,12 +279,15 @@ pub async fn run_mutation_tests(
 }
 
 /// Test a single mutation
+///
+/// Returns an error only when the mutated file cannot be restored: the source
+/// then still holds the mutant, and the run must stop.
 async fn test_single_mutation(
     project_path: &Path,
     test_command: &TestCommand,
     mutation: &Mutation,
     timeout_duration: Duration,
-) -> MutantTestResult {
+) -> Result<MutantTestResult> {
     let start = Instant::now();
 
     // Read the original file
@@ -255,13 +304,13 @@ async fn test_single_mutation(
         Ok(s) => s,
         Err(e) => {
             warn!(file = %file_path.display(), error = %e, "failed to read file for mutation");
-            return MutantTestResult {
+            return Ok(MutantTestResult {
                 mutation: mutation.clone(),
                 status: MutantStatus::Error,
                 duration: start.elapsed(),
                 output: None,
                 error: Some(format!("Failed to read file: {}", e)),
-            };
+            });
         }
     };
 
@@ -269,27 +318,39 @@ async fn test_single_mutation(
     let mutated_source = mutation.apply(&original_source);
 
     // Create RAII guard to restore file on any exit path (including panic)
-    let _restore_guard = FileRestoreGuard {
+    let mut restore_guard = FileRestoreGuard {
         path: file_path.clone(),
         original_content: original_source,
+        restored: false,
     };
 
     // Write the mutated file
     if let Err(e) = std::fs::write(file_path, &mutated_source) {
         warn!(file = %file_path.display(), error = %e, "failed to write mutated file");
-        return MutantTestResult {
+        return Ok(MutantTestResult {
             mutation: mutation.clone(),
             status: MutantStatus::Error,
             duration: start.elapsed(),
             output: None,
             error: Some(format!("Failed to write mutated file: {}", e)),
-        };
+        });
     }
 
     // Run the test command
     let test_result = timeout(timeout_duration, test_command.run(project_path)).await;
 
-    // File will be restored by _restore_guard when it goes out of scope
+    if let Err(error) = restore_guard.restore() {
+        anyhow::bail!(
+            "Could not restore {} after mutant {} (line {}, `{}` -> `{}`): {}. \
+             The file still holds this mutant; restore it before running again.",
+            file_path.display(),
+            mutation.id,
+            mutation.location.start_line,
+            mutation.original,
+            mutation.mutated,
+            error
+        );
+    }
 
     // Interpret the result
     let (status, output, error) = match test_result {
@@ -325,13 +386,13 @@ async fn test_single_mutation(
         warn!(file = %file_path.display(), error, "mutation test errored");
     }
 
-    MutantTestResult {
+    Ok(MutantTestResult {
         mutation: mutation.clone(),
         status,
         duration,
         output,
         error,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -419,6 +480,75 @@ mod tests {
 
         restored.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    /// A test command that takes about a second, long enough to map a file.
+    #[cfg(windows)]
+    fn slow_command() -> TestCommand {
+        TestCommand::parse("ping -n 2 127.0.0.1").unwrap()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_stops_when_a_mutated_file_stays_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [dir.path().join("a.dart"), dir.path().join("b.dart")];
+        for file in &files {
+            std::fs::write(file, "+ 1").unwrap();
+        }
+        let mutations: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(i, file)| create_mutation_for_file(file, &format!("mutant-{i}")))
+            .collect();
+
+        // Map whichever file gets mutated first and keep it mapped until the
+        // run returns. Record whether the other file is ever mutated.
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let files = files.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut held: Option<(usize, _)> = None;
+                let mut other_mutated = false;
+                while !done.load(Ordering::SeqCst) {
+                    for (i, file) in files.iter().enumerate() {
+                        let mutated = std::fs::read_to_string(file).unwrap_or_default() != "+ 1";
+                        match &held {
+                            None if mutated => held = Some((i, map_file(file))),
+                            Some((h, _)) if *h != i && mutated => other_mutated = true,
+                            _ => {}
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                (held.map(|(i, _)| i), other_mutated)
+            })
+        };
+
+        let result = run_mutation_tests(
+            dir.path(),
+            &slow_command(),
+            &mutations,
+            1,
+            30,
+            ProgressBar::hidden(),
+        )
+        .await;
+        done.store(true, Ordering::SeqCst);
+        let (held, other_mutated) = watcher.join().unwrap();
+
+        let held = held.expect("the watcher never saw a mutated file");
+        let message = format!("{:#}", result.expect_err("the run must stop"));
+        assert!(
+            message.contains(&files[held].display().to_string()),
+            "the error must name the file: {message}"
+        );
+        assert!(
+            message.contains(&format!("mutant-{held}")),
+            "the error must name the mutant: {message}"
+        );
+        assert!(!other_mutated, "no mutant may run after the failed restore");
     }
 
     #[test]
