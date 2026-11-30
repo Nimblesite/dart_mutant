@@ -24,9 +24,40 @@ struct FileRestoreGuard {
     original_content: String,
 }
 
+/// How long a restore keeps retrying while another process holds the file.
+const RESTORE_RETRY_WINDOW: Duration = Duration::from_secs(5);
+
+/// The pause between two restore attempts.
+const RESTORE_RETRY_PAUSE: Duration = Duration::from_millis(50);
+
+/// Write `content` back to `path`, retrying for up to `window` while another
+/// process has the file open.
+///
+/// Implements [RUNNER-RESTORE]: on Windows, a process that maps or locks a file
+/// (`git diff` maps the files it compares) makes writes to it fail for a moment.
+fn restore_file(path: &Path, content: &str, window: Duration) -> std::io::Result<()> {
+    let start = Instant::now();
+    loop {
+        match std::fs::write(path, content) {
+            Ok(()) => return Ok(()),
+            Err(error) if is_file_in_use(&error) && start.elapsed() < window => {
+                debug!(file = %path.display(), %error, "file in use, retrying restore");
+                std::thread::sleep(RESTORE_RETRY_PAUSE);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Windows errors that mean another process has the file open: a sharing
+/// violation (32), a lock violation (33) or a mapped section (1224).
+fn is_file_in_use(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33 | 1224))
+}
+
 impl Drop for FileRestoreGuard {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::write(&self.path, &self.original_content) {
+        if let Err(e) = restore_file(&self.path, &self.original_content, RESTORE_RETRY_WINDOW) {
             eprintln!(
                 "Warning: Failed to restore file {}: {}",
                 self.path.display(),
@@ -354,6 +385,40 @@ mod tests {
             ai_suggested: false,
             ai_confidence: None,
         }
+    }
+
+    /// Map `path` in memory, as `git diff` does, so Windows refuses to write it.
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn map_file(path: &Path) -> (std::fs::File, memmap2::Mmap) {
+        let file = std::fs::File::open(path).unwrap();
+        // SAFETY: the test only reads the mapping and nothing truncates the
+        // file while it is mapped (Windows refuses that write).
+        let map = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+        (file, map)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_waits_until_a_mapped_file_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.dart");
+        std::fs::write(&path, "mutated").unwrap();
+        let mapped = map_file(&path);
+        assert!(
+            std::fs::write(&path, "probe").is_err(),
+            "the mapping must block writes, or this test proves nothing"
+        );
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(mapped);
+        });
+        let restored = restore_file(&path, "original", Duration::from_secs(5));
+        releaser.join().unwrap();
+
+        restored.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
     }
 
     #[test]
