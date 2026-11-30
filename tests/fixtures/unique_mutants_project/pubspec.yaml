@@ -1,0 +1,9 @@
+name: unique_mutants_project
+description: Fixture with one boolean literal and two `&&` on one line, to check that each mutant is reported once and with its own id.
+publish_to: none
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dev_dependencies:
+  test: ^1.24.0

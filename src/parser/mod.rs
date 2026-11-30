@@ -189,7 +189,10 @@ fn find_mutations_in_node(
         }
 
         // Boolean literals
-        "true" | "false" => {
+        // Implements [PARSER-BOOLEAN-LITERAL]: the grammar wraps the literal's
+        // anonymous token in a named node of the same kind. Only the named
+        // node is a mutation site, so each literal yields one mutation.
+        "true" | "false" if node.is_named() => {
             mutations.push(create_boolean_mutation(&node, source, file_path));
         }
 
@@ -687,6 +690,41 @@ mod tests {
             string_mutations,
             vec!["'hello'"],
             "import/export/part/part of directives must not be mutated"
+        );
+    }
+
+    #[test]
+    fn test_each_boolean_literal_yields_one_mutation() {
+        let source = r#"
+            class Settings {
+              const Settings({this.flag = false});
+              final bool flag;
+            }
+            bool plain() { return true; }
+            Settings named() => Settings(flag: true);
+            void positional(bool value) {}
+            void run() {
+              positional(false);
+              final x = true;
+              final pair = [true, false];
+            }
+        "#;
+        let starts: Vec<usize> = parse_mutations(source)
+            .into_iter()
+            .filter(|m| {
+                matches!(
+                    m.operator,
+                    MutationOperator::BooleanTrueToFalse | MutationOperator::BooleanFalseToTrue
+                )
+            })
+            .map(|m| m.location.byte_start)
+            .collect();
+
+        // 7 literals in the source: one mutation each.
+        assert_eq!(starts.len(), 7);
+        assert_eq!(
+            starts.iter().collect::<std::collections::HashSet<_>>().len(),
+            7
         );
     }
 
