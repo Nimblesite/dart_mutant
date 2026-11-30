@@ -13,9 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-pub use test_command::TestCommand;
+pub use test_command::{TestCommand, TestRun};
 use tokio::sync::{Mutex, Semaphore};
-use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 /// RAII guard that restores a file to its original content on drop, unless
@@ -126,19 +125,22 @@ pub async fn verify_baseline(
 ) -> Result<BaselineStatus> {
     info!(project = %project_path.display(), timeout_secs, "verifying baseline test suite");
     let timeout_duration = Duration::from_secs(timeout_secs);
-    match timeout(timeout_duration, test_command.run(project_path)).await {
-        Ok(Ok((0, _, _))) => {
+    match test_command.run(project_path, timeout_duration).await? {
+        TestRun::Finished { exit_code: 0, .. } => {
             info!("baseline passed — proceeding with mutation testing");
             Ok(BaselineStatus::Passing)
         }
-        Ok(Ok((exit_code, stdout, stderr))) => {
+        TestRun::Finished {
+            exit_code,
+            stdout,
+            stderr,
+        } => {
             warn!(exit_code, "baseline test suite failed on unmutated code");
             Ok(BaselineStatus::Failing {
                 details: format!("{stdout}{stderr}"),
             })
         }
-        Ok(Err(error)) => Err(error),
-        Err(_) => {
+        TestRun::TimedOut => {
             warn!(timeout_secs, "baseline test run timed out");
             Ok(BaselineStatus::Failing {
                 details: format!("baseline test run timed out after {timeout_secs}s"),
@@ -385,13 +387,17 @@ async fn test_single_mutation(
     }
 
     // Run the test command
-    let test_result = timeout(timeout_duration, test_command.run(project_path)).await;
+    let test_result = test_command.run(project_path, timeout_duration).await;
 
     restore_or_stop(&mut restore_guard, mutation)?;
 
     // Interpret the result
     let (status, output, error) = match test_result {
-        Ok(Ok((exit_code, stdout, stderr))) => {
+        Ok(TestRun::Finished {
+            exit_code,
+            stdout,
+            stderr,
+        }) => {
             if exit_code == 0 {
                 // Tests passed - mutation survived (bad!)
                 (MutantStatus::Survived, Some(stdout), None)
@@ -400,8 +406,8 @@ async fn test_single_mutation(
                 (MutantStatus::Killed, Some(stdout), Some(stderr))
             }
         }
-        Ok(Err(e)) => (MutantStatus::Error, None, Some(e.to_string())),
-        Err(_) => {
+        Err(e) => (MutantStatus::Error, None, Some(e.to_string())),
+        Ok(TestRun::TimedOut) => {
             // Timeout - counts as killed (infinite loop protection)
             (
                 MutantStatus::Timeout,

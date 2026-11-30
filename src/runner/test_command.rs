@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 use tracing::{debug, info, trace};
 
@@ -41,23 +42,105 @@ impl TestCommand {
         })
     }
 
-    /// Run the command in `project_path` and return (exit code, stdout, stderr).
-    pub async fn run(&self, project_path: &Path) -> Result<(i32, String, String)> {
+    /// Run the command in `project_path`, giving up after `limit`.
+    ///
+    /// Implements [RUNNER-TIMEOUT]: when `limit` runs out, every process the
+    /// command started is stopped before this returns, so no test from this
+    /// run overlaps the next one.
+    pub async fn run(&self, project_path: &Path, limit: Duration) -> Result<TestRun> {
         trace!(project = %project_path.display(), program = %self.name, "spawning test command");
-        let output = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .args(&self.args)
             .current_dir(project_path)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
+            .stderr(Stdio::piped());
+        // Its own process group, so a timeout can stop the whole tree.
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command
+            .spawn()
             .with_context(|| format!("Failed to run test command `{}`", self.name))?;
+        let stdout = read_all(child.stdout.take());
+        let stderr = read_all(child.stderr.take());
 
-        let exit_code = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        Ok((exit_code, stdout, stderr))
+        let waited = tokio::time::timeout(limit, child.wait()).await;
+        let Ok(status) = waited else {
+            debug!(program = %self.name, "test command timed out, stopping it");
+            kill_tree(&mut child).await;
+            stdout.abort();
+            stderr.abort();
+            return Ok(TestRun::TimedOut);
+        };
+        let status =
+            status.with_context(|| format!("Failed to wait for test command `{}`", self.name))?;
+        let stdout = stdout.await.unwrap_or_default();
+        let stderr = stderr.await.unwrap_or_default();
+        let run = TestRun::Finished {
+            exit_code: status.code().unwrap_or(-1),
+            stdout,
+            stderr,
+        };
+        Ok(run)
     }
+}
+
+/// What a test command did.
+#[derive(Debug)]
+pub enum TestRun {
+    /// The command exited on its own.
+    Finished {
+        /// The exit code, or -1 when the process had none.
+        exit_code: i32,
+        /// Everything the command wrote to stdout.
+        stdout: String,
+        /// Everything the command wrote to stderr.
+        stderr: String,
+    },
+    /// The command ran past the limit and was stopped.
+    TimedOut,
+}
+
+/// Force-stop `child` and every process it started, then reap it.
+///
+/// `flutter test` runs as a tree (`flutter.bat`, the Flutter tool, the test
+/// engine), and killing only the root leaves the rest running. Windows uses
+/// `taskkill /T`; Unix kills the process group the child leads.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(windows)]
+        let stopped = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .output()
+            .await;
+        #[cfg(not(windows))]
+        let stopped = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .output()
+            .await;
+        if let Err(error) = stopped {
+            debug!(pid, %error, "could not stop the test process tree");
+        }
+    }
+    if let Err(error) = child.kill().await {
+        debug!(%error, "test process already gone");
+    }
+}
+
+/// Read a child's pipe to the end in the background.
+fn read_all<R>(pipe: Option<R>) -> tokio::task::JoinHandle<String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut bytes)
+                .await
+                .ok();
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
 }
 
 /// Resolve a bare program name through `PATH` (and `PATHEXT` on Windows, so
@@ -122,6 +205,47 @@ mod tests {
     #[test]
     fn unclosed_quote_is_rejected() {
         assert!(split_words(r#"flutter test --name "half"#).is_err());
+    }
+
+    /// A command whose grandchild writes `marker` after about two seconds.
+    fn command_with_slow_grandchild() -> TestCommand {
+        #[cfg(windows)]
+        let line = r#"cmd /c cmd /c "ping -n 3 127.0.0.1 >nul & echo done> marker""#;
+        #[cfg(not(windows))]
+        let line = r#"sh -c "sh -c 'sleep 2; touch marker' & wait""#;
+        TestCommand::parse(line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn finished_command_reports_its_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = command_with_slow_grandchild();
+
+        let run = command
+            .run(dir.path(), Duration::from_secs(30))
+            .await
+            .unwrap();
+
+        assert!(matches!(run, TestRun::Finished { exit_code: 0, .. }));
+        assert!(dir.path().join("marker").exists());
+    }
+
+    #[tokio::test]
+    async fn timed_out_command_stops_its_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = command_with_slow_grandchild();
+
+        let run = command
+            .run(dir.path(), Duration::from_millis(500))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        assert!(matches!(run, TestRun::TimedOut));
+        assert!(
+            !dir.path().join("marker").exists(),
+            "a grandchild kept running after the timeout"
+        );
     }
 
     #[test]
