@@ -66,7 +66,10 @@ fn run_on_fixture() -> Option<(serde_json::Value, String)> {
     let output = run_dart_mutant(&project, &out_dir);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "dart_mutant failed:\n{stdout}\n{stderr}");
+    assert!(
+        output.status.success(),
+        "dart_mutant failed:\n{stdout}\n{stderr}"
+    );
     let json = std::fs::read_to_string(out_dir.join("mutation-report.json")).expect("read report");
     Some((serde_json::from_str(&json).expect("parse report"), stdout))
 }
@@ -100,7 +103,12 @@ fn console_total(stdout: &str) -> usize {
         .lines()
         .find(|l| l.contains("Total Mutants:"))
         .expect("Total Mutants line");
-    line.split(':').nth(1).unwrap().trim().parse().expect("total")
+    line.split(':')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("total")
 }
 
 fn mutator_name(mutant: &serde_json::Value) -> &str {

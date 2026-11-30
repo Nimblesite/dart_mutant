@@ -723,7 +723,10 @@ mod tests {
         // 7 literals in the source: one mutation each.
         assert_eq!(starts.len(), 7);
         assert_eq!(
-            starts.iter().collect::<std::collections::HashSet<_>>().len(),
+            starts
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
             7
         );
     }
@@ -740,7 +743,10 @@ mod tests {
                 .count(),
             2
         );
-        assert!(has_operator(&mutations, MutationOperator::ComparisonGtToGte));
+        assert!(has_operator(
+            &mutations,
+            MutationOperator::ComparisonGtToGte
+        ));
         assert!(has_operator(&mutations, MutationOperator::ComparisonGtToLt));
         let ids: std::collections::HashSet<_> = mutations.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids.len(), mutations.len());
