@@ -80,12 +80,15 @@ impl Mutation {
         replacement: String,
         operator: MutationOperator,
     ) -> Self {
+        // Implements [MUTATION-ID]: the column keeps two equal operators on
+        // one line apart, so distinct mutations never share an id.
         let id = format!(
             "{:x}",
             md5::compute(format!(
-                "{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}",
                 file_path.display(),
                 line,
+                column,
                 original,
                 replacement
             ))
